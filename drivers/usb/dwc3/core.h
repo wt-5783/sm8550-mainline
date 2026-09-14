@@ -1443,6 +1443,7 @@ struct dwc3 {
 	unsigned		suspended:1;
 	unsigned		susphy_state:1;
 	unsigned		xhci_power_lost:1;
+	unsigned		skip_phy_init:1;
 
 	u16			imod_interval;
 

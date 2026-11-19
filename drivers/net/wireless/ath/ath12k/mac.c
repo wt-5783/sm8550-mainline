@@ -14935,15 +14935,22 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 	u32 ht_cap = U32_MAX, antennas_rx = 0, antennas_tx = 0;
 	bool is_6ghz = false, is_raw_mode = false, is_monitor_disable = false;
 	u8 *mac_addr = NULL;
+	u8 mac_fwnode[ETH_ALEN] __aligned(2);
+	bool have_mac_fwnode;
 	u8 mbssid_max_interfaces = 0;
 
 	wiphy->max_ap_assoc_sta = 0;
+
+	have_mac_fwnode = !device_get_mac_address(ab->dev, mac_fwnode);
 
 	for_each_ar(ah, ar, i) {
 		u32 ht_cap_info = 0;
 
 		pdev = ar->pdev;
-		if (ar->ab->pdevs_macaddr_valid) {
+		if (have_mac_fwnode) {
+			ether_addr_copy(ar->mac_addr, mac_fwnode);
+			ar->mac_addr[4] += ar->pdev_idx;
+		} else if (ar->ab->pdevs_macaddr_valid) {
 			ether_addr_copy(ar->mac_addr, pdev->mac_addr);
 		} else {
 			ether_addr_copy(ar->mac_addr, ar->ab->mac_addr);
@@ -14995,6 +15002,9 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 
 	wiphy->available_antennas_rx = antennas_rx;
 	wiphy->available_antennas_tx = antennas_tx;
+
+	if (have_mac_fwnode)
+		mac_addr = mac_fwnode;
 
 	SET_IEEE80211_PERM_ADDR(hw, mac_addr);
 	ath12k_mac_setup_mac_address_list(ah, mac_addr);

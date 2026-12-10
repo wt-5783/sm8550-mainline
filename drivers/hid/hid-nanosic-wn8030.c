@@ -16,6 +16,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/poll.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -51,13 +52,16 @@ struct nanosic_wn8030 {
 	struct mutex io_lock;
 	struct mutex conn_mutex;
 	struct completion resume_ack;
+	struct completion kb_sleep_ack;
 	struct work_struct input_state_work;
 	struct work_struct reload_work;
 	struct input_handler hall_handler;
 	struct input_handle hall_handle;
 
 	bool suspended;
+	bool draining;
 	bool powered_off;
+	bool irq_wake_enabled;
 	bool keyboard_attached;
 	bool userspace_angle_enabled;
 	bool input_enabled;
@@ -828,6 +832,19 @@ static irqreturn_t nanosic_wn8030_handler(int irq, void *data)
 	u8 buf[XM_WN8030_I2C_READ];
 
 	complete(&nanosic->resume_ack);
+	if (READ_ONCE(nanosic->draining)) {
+		mutex_lock(&nanosic->io_lock);
+		ret = regmap_bulk_read(nanosic->regmap, 0x4c, buf, sizeof(buf));
+		mutex_unlock(&nanosic->io_lock);
+		if (!ret) {
+			dev_dbg(nanosic->dev, "suspend drain pkt=%*ph\n", 16, buf);
+			if (buf[0] == 0x57 && buf[3] == 0x22 &&
+			    buf[5] == 0x38 && buf[6] == 0x80 &&
+			    buf[7] == 0x25 && buf[8] == 0x01 && buf[9] == 0x00)
+				complete(&nanosic->kb_sleep_ack);
+		}
+		return IRQ_HANDLED;
+	}
 	if (READ_ONCE(nanosic->suspended))
 		return IRQ_HANDLED;
 
@@ -1475,6 +1492,7 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 	mutex_init(&nanosic->io_lock);
 	mutex_init(&nanosic->conn_mutex);
 	init_completion(&nanosic->resume_ack);
+	init_completion(&nanosic->kb_sleep_ack);
 
 	dev_set_drvdata(nanosic->dev, nanosic);
 	i2c_set_clientdata(client, nanosic);
@@ -1567,6 +1585,14 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 		goto err_input;
 	}
 
+	/*
+	 * i2c-core registers client->irq as an unconditional wake IRQ when
+	 * wakeup-source is set in DT. Detach it so suspend() can arm wake
+	 * selectively (only when the lid is open and keyboard is usable)
+	 * while still honoring userspace power/wakeup control.
+	 */
+	dev_pm_clear_wake_irq(&client->dev);
+
 	return 0;
 
 err_input:
@@ -1644,6 +1670,11 @@ static int nanosic_wn8030_resume(struct device *dev)
 	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
 	int ret;
 
+	if (nanosic->irq_wake_enabled) {
+		disable_irq_wake(nanosic->client->irq);
+		nanosic->irq_wake_enabled = false;
+	}
+
 	if (nanosic->powered_off) {
 		/*
 		 * The shared VDDIO/DVDD rails were cut in suspend, so the MCU
@@ -1662,28 +1693,40 @@ static int nanosic_wn8030_resume(struct device *dev)
 	}
 
 	reinit_completion(&nanosic->resume_ack);
-	WRITE_ONCE(nanosic->suspended, false);
-	enable_irq(nanosic->client->irq);
 
 	mutex_lock(&nanosic->io_lock);
 	gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
+	usleep_range(5000, 6000);
 	mutex_unlock(&nanosic->io_lock);
+
+	WRITE_ONCE(nanosic->suspended, false);
+	enable_irq(nanosic->client->irq);
 
 	if (!wait_for_completion_timeout(&nanosic->resume_ack,
 					 msecs_to_jiffies(100))) {
-		dev_warn(dev, "timeout waiting for chip resume. Resetting chip...\n");
-		mutex_lock(&nanosic->io_lock);
-		gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
-		msleep(10);
-		gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
-		msleep(20);
-		mutex_unlock(&nanosic->io_lock);
-		schedule_work(&nanosic->reload_work);
-		return 0;
+		/*
+		 * On aborted suspends the MCU may still be awake and omit an
+		 * unsolicited wake IRQ. Probe it with set_kb_power(true) before
+		 * falling back to a full chip reset and firmware reload.
+		 */
+		ret = nanosic_wn8030_set_kb_power(nanosic, true);
+		if (ret) {
+			dev_warn(dev, "timeout waiting for chip resume (%d). Resetting chip...\n",
+				 ret);
+			mutex_lock(&nanosic->io_lock);
+			gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
+			msleep(10);
+			gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
+			msleep(20);
+			mutex_unlock(&nanosic->io_lock);
+			schedule_work(&nanosic->reload_work);
+			return 0;
+		}
+	} else {
+		/* Wake up keyboard after MCU exits sleep */
+		nanosic_wn8030_set_kb_power(nanosic, true);
 	}
 
-	/* Wake up keyboard after MCU exits sleep */
-	nanosic_wn8030_set_kb_power(nanosic, true);
 	if (READ_ONCE(nanosic->keyboard_attached))
 		qcom_battmgr_set_keyboard_plugin(true);
 	schedule_work(&nanosic->input_state_work);
@@ -1694,27 +1737,55 @@ static int nanosic_wn8030_resume(struct device *dev)
 static int nanosic_wn8030_suspend(struct device *dev)
 {
 	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
+	bool allow_wake = device_may_wakeup(dev) &&
+			  READ_ONCE(nanosic->keyboard_attached) &&
+			  !READ_ONCE(nanosic->lid_closed) &&
+			  !READ_ONCE(nanosic->tablet_mode);
+	int ret;
 
-	if (READ_ONCE(nanosic->keyboard_attached))
-		nanosic_wn8030_set_kb_power(nanosic, false);
-
-	WRITE_ONCE(nanosic->suspended, true);
-	disable_irq(nanosic->client->irq);
 	cancel_work_sync(&nanosic->reload_work);
 	cancel_work_sync(&nanosic->input_state_work);
 
-	if (device_may_wakeup(dev)) {
+	if (allow_wake) {
 		/*
 		 * Keep the MCU rails active so a keypress can wake the tablet
-		 * via PDC wake IRQ; userspace can disable power/wakeup to cut
-		 * the shared rails instead.
+		 * via PDC wake IRQ while the lid is open. When the lid is
+		 * closed, keyboard folded back, or detached, we power off the
+		 * MCU and leave IRQ wake disarmed to avoid spurious backpack
+		 * wakeups.
+		 *
+		 * Drain the ACK/status packets generated by set_kb_power(false)
+		 * via I2C while the IRQ handler is still active, so the MCU TX
+		 * buffer is empty before entering sleep.
 		 */
 		nanosic->powered_off = false;
+		reinit_completion(&nanosic->kb_sleep_ack);
+
+		WRITE_ONCE(nanosic->draining, true);
+		nanosic_wn8030_set_kb_power(nanosic, false);
+		wait_for_completion_timeout(&nanosic->kb_sleep_ack,
+					    msecs_to_jiffies(80));
+		msleep(5);
+		WRITE_ONCE(nanosic->suspended, true);
+		WRITE_ONCE(nanosic->draining, false);
+
 		mutex_lock(&nanosic->io_lock);
 		gpiod_set_value_cansleep(nanosic->sleep_gpio, 1);
 		mutex_unlock(&nanosic->io_lock);
-		msleep(10);
+		msleep(20);
+		disable_irq(nanosic->client->irq);
+
+		ret = enable_irq_wake(nanosic->client->irq);
+		if (ret)
+			dev_warn(dev, "failed to enable wake irq %d: %d\n",
+				 nanosic->client->irq, ret);
+		else
+			nanosic->irq_wake_enabled = true;
 	} else {
+		if (READ_ONCE(nanosic->keyboard_attached))
+			nanosic_wn8030_set_kb_power(nanosic, false);
+		WRITE_ONCE(nanosic->suspended, true);
+		disable_irq(nanosic->client->irq);
 		nanosic->powered_off = true;
 		nanosic_wn8030_power_off(nanosic);
 	}

@@ -2439,6 +2439,7 @@ out_complete:
 static bool qcom_battmgr_is_charger_notification(const void *data, size_t len, void *priv)
 {
 	const struct qcom_battmgr_message *msg = data;
+	struct qcom_battmgr *battmgr = priv;
 	unsigned int notification;
 
 	if (len < sizeof(msg->hdr) + sizeof(msg->notification))
@@ -2448,7 +2449,17 @@ static bool qcom_battmgr_is_charger_notification(const void *data, size_t len, v
 
 	notification = le32_to_cpu(msg->notification) & 0xff;
 
-	return notification == NOTIF_USB_PROPERTY || notification == NOTIF_WLS_PROPERTY;
+	/*
+	 * Wake on charger attach when offline so the charger stack runs, but
+	 * mute periodic PPS/telemetry property updates while already charging
+	 * (cable detach is handled by ucsi_glink).
+	 */
+	if (notification == NOTIF_USB_PROPERTY)
+		return !READ_ONCE(battmgr->usb.online);
+	if (notification == NOTIF_WLS_PROPERTY)
+		return !READ_ONCE(battmgr->wireless.online);
+
+	return false;
 }
 
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)

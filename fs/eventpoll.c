@@ -38,6 +38,7 @@
 #include <linux/compat.h>
 #include <linux/rculist.h>
 #include <linux/capability.h>
+#include <linux/pid_namespace.h>
 #include <linux/seqlock.h>
 #include <net/busy_poll.h>
 
@@ -2546,7 +2547,8 @@ SYSCALL_DEFINE1(epoll_create, int, size)
 #ifdef CONFIG_PM_SLEEP
 static inline void ep_take_care_of_epollwakeup(struct epoll_event *epev)
 {
-	if ((epev->events & EPOLLWAKEUP) && !capable(CAP_BLOCK_SUSPEND))
+	if ((epev->events & EPOLLWAKEUP) &&
+	    (!capable(CAP_BLOCK_SUSPEND) || !task_is_in_init_pid_ns(current)))
 		epev->events &= ~EPOLLWAKEUP;
 }
 #else

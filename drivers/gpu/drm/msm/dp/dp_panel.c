@@ -233,6 +233,8 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 		}
 	}
 	link_info = &msm_dp_panel->link_info;
+	/* Hotplug can replace a high-rate DP sink with a slower branch. */
+	memset(link_info, 0, sizeof(*link_info));
 	link_info->revision = dpcd[DP_DPCD_REV];
 	major = (link_info->revision >> 4) & 0x0f;
 	minor = link_info->revision & 0x0f;

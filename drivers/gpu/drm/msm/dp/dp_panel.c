@@ -1043,6 +1043,26 @@ static void msm_dp_panel_config_misc_colorimetry(struct msm_dp_panel_private *pa
 	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
 }
 
+bool msm_dp_panel_needs_vsc_sdp(const struct msm_dp_panel *msm_dp_panel)
+{
+	const struct msm_dp_panel_private *panel;
+
+	if (!msm_dp_panel || !msm_dp_panel->vsc_sdp_supported)
+		return false;
+
+	panel = container_of(msm_dp_panel, struct msm_dp_panel_private,
+			     msm_dp_panel);
+
+	/*
+	 * Send VSC SDP only when colorimetry/format metadata actually requires
+	 * it (YUV420, HDR, or non-default colorspace). Plain SDR RGB must stay
+	 * on standard MSA MISC0 so DP-to-HDMI bridges lock reliably.
+	 */
+	return msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 ||
+	       panel->hdr_sdp_enabled ||
+	       panel->colorspace != DRM_MODE_COLORIMETRY_DEFAULT;
+}
+
 static int msm_dp_panel_setup_vsc_sdp(struct msm_dp_panel *msm_dp_panel)
 {
 	struct msm_dp_panel_private *panel =
@@ -1062,11 +1082,12 @@ static int msm_dp_panel_setup_vsc_sdp(struct msm_dp_panel *msm_dp_panel)
 	yuv_420 = msm_dp_mode->out_fmt_is_yuv_420;
 	msm_dp_panel_config_misc_colorimetry(panel);
 
-	if (!msm_dp_panel->vsc_sdp_supported) {
+	if (!msm_dp_panel_needs_vsc_sdp(msm_dp_panel)) {
 		msm_dp_panel_disable_vsc_sdp(msm_dp_panel);
 
-		if (yuv_420 || panel->hdr_sdp_enabled ||
-		    panel->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)
+		if (!msm_dp_panel->vsc_sdp_supported &&
+		    (yuv_420 || panel->hdr_sdp_enabled ||
+		     panel->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB))
 			return -EOPNOTSUPP;
 
 		return 0;

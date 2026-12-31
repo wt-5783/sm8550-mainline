@@ -98,6 +98,7 @@ void msm_dp_panel_dsc_hw_config(struct msm_dp_panel *msm_dp_panel,
 				bool wide_bus_en);
 void msm_dp_panel_flush_pps(struct msm_dp_panel *msm_dp_panel);
 
+bool msm_dp_panel_needs_vsc_sdp(const struct msm_dp_panel *msm_dp_panel);
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp);
 void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel);
 int msm_dp_panel_config_hdr(struct msm_dp_panel *msm_dp_panel,

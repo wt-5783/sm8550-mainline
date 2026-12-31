@@ -1443,8 +1443,14 @@ bool msm_dp_display_vsc_sdp_supported(const struct msm_dp *msm_dp_display)
 bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 			       const struct drm_display_mode *mode)
 {
-	return msm_dp_display_vsc_sdp_supported(msm_dp_display) ||
-		!!msm_dp_get_dsc_config((struct msm_dp *)msm_dp_display);
+	const struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private,
+			  msm_dp_display);
+
+	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode) ||
+	       msm_dp_panel_needs_vsc_sdp(dp->panel) ||
+	       !!msm_dp_get_dsc_config((struct msm_dp *)msm_dp_display);
 }
 
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)

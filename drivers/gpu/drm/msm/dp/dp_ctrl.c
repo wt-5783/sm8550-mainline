@@ -218,9 +218,9 @@ static inline void msm_dp_write_stream_link(struct msm_dp_ctrl_private *ctrl,
 }
 
 static int msm_dp_aux_link_configure(struct drm_dp_aux *aux,
-					struct msm_dp_link_info *link)
+				     struct msm_dp_link_info *link)
 {
-	u8 lane_count, bw_code;
+	u8 values[2], lane_count, bw_code;
 	int err;
 
 	lane_count = link->num_lanes;
@@ -228,20 +228,23 @@ static int msm_dp_aux_link_configure(struct drm_dp_aux *aux,
 	if (link->capabilities & DP_LINK_CAP_ENHANCED_FRAMING)
 		lane_count |= DP_LANE_COUNT_ENHANCED_FRAME_EN;
 
-	err = drm_dp_dpcd_writeb(aux, DP_LANE_COUNT_SET, lane_count);
-	if (err < 0)
-		return err;
-
 	if (link->use_rate_set) {
+		err = drm_dp_dpcd_writeb(aux, DP_LANE_COUNT_SET, lane_count);
+		if (err < 0)
+			return err;
+
 		DRM_DEBUG_DP("using LINK_RATE_SET: 0x%02x", link->rate_set);
-		err = drm_dp_dpcd_writeb(aux, DP_LINK_RATE_SET, link->rate_set);
-	} else {
-		bw_code = drm_dp_link_rate_to_bw_code(link->rate);
-		DRM_DEBUG_DP("using LINK_BW_SET: 0x%02x", bw_code);
-		err = drm_dp_dpcd_writeb(aux, DP_LINK_BW_SET, bw_code);
+		return drm_dp_dpcd_writeb(aux, DP_LINK_RATE_SET, link->rate_set);
 	}
 
-	return err;
+	bw_code = drm_dp_link_rate_to_bw_code(link->rate);
+	DRM_DEBUG_DP("using LINK_BW_SET: 0x%02x, lanes: 0x%02x",
+		     bw_code, lane_count);
+	values[0] = bw_code;
+	values[1] = lane_count;
+	err = drm_dp_dpcd_write(aux, DP_LINK_BW_SET, values, sizeof(values));
+
+	return err < 0 ? err : 0;
 }
 
 /*
@@ -386,13 +389,18 @@ static void msm_dp_ctrl_mainlink_disable(struct msm_dp_ctrl_private *ctrl)
 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
 }
 
-static void msm_dp_setup_peripheral_flush(struct msm_dp_ctrl_private *ctrl)
+static void msm_dp_setup_peripheral_flush(struct msm_dp_ctrl_private *ctrl,
+					  const struct msm_dp_panel *panel)
 {
 	u32 mainlink_ctrl;
 
 	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+	mainlink_ctrl &= ~DP_MAINLINK_CTRL_FLUSH_MODE_MASK;
 
-	if (ctrl->hw_revision >= DP_HW_VERSION_1_2)
+	if (ctrl->hw_revision >= DP_HW_VERSION_1_2 &&
+	    (panel->msm_dp_mode.out_fmt_is_yuv_420 ||
+	     panel->msm_dp_mode.dsc_en ||
+	     msm_dp_panel_needs_vsc_sdp(panel)))
 		mainlink_ctrl |= DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE;
 	else
 		mainlink_ctrl |= DP_MAINLINK_FLUSH_MODE_UPDATE_SDP;
@@ -493,6 +501,35 @@ static void msm_dp_ctrl_config_ctrl_link(struct msm_dp_ctrl_private *ctrl,
 	drm_dbg_dp(ctrl->drm_dev, "link DP_CONFIGURATION_CTRL=0x%x\n", config);
 
 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
+}
+
+static void msm_dp_ctrl_config_mainlink_levels(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 safe_to_exit_level, mainlink_levels;
+
+	switch (ctrl->link->link_params.num_lanes) {
+	case 1:
+		safe_to_exit_level = 14;
+		break;
+	case 2:
+		safe_to_exit_level = 8;
+		break;
+	case 4:
+		safe_to_exit_level = 5;
+		break;
+	default:
+		safe_to_exit_level = 14;
+		break;
+	}
+
+	mainlink_levels = msm_dp_read_link(ctrl, REG_DP_MAINLINK_LEVELS);
+	mainlink_levels &= ~GENMASK(4, 0);
+	mainlink_levels |= safe_to_exit_level;
+
+	drm_dbg_dp(ctrl->drm_dev, "mainlink_levels=%#x (lanes=%u)\n",
+		   mainlink_levels, ctrl->link->link_params.num_lanes);
+
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, mainlink_levels);
 }
 
 static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
@@ -1727,7 +1764,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 
 	msm_dp_aux_link_configure(ctrl->aux, &link_info);
 
-	if (drm_dp_max_downspread(dpcd))
+	/* Only advertise 0.5% SSC when the PHY actually drives spread spectrum. */
+	if (ctrl->phy_opts.dp.ssc)
 		encoding[0] |= DP_SPREAD_AMP_0_5;
 
 	/* config DOWNSPREAD_CTRL and MAIN_LINK_CHANNEL_CODING_SET */
@@ -1781,7 +1819,8 @@ static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, val);
 
 	if (panel->fec_capable)
-		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION, DP_FEC_READY);
+		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION,
+				   panel->msm_dp_mode.dsc_en ? DP_FEC_READY : 0);
 
 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN)
 		return ret;
@@ -1931,6 +1970,7 @@ static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 	ctrl->phy_opts.dp.link_rate = ctrl->link->link_params.rate / 100;
 	ctrl->phy_opts.dp.ssc = drm_dp_max_downspread(dpcd);
 
+	phy_validate(phy, PHY_MODE_DP, 0, &ctrl->phy_opts);
 	phy_configure(phy, &ctrl->phy_opts);
 	phy_power_on(phy);
 
@@ -2652,7 +2692,9 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 	reinit_completion(&ctrl->video_comp);
 
 	msm_dp_ctrl_lane_mapping(ctrl);
-	msm_dp_setup_peripheral_flush(ctrl);
+	msm_dp_setup_peripheral_flush(ctrl, panel);
+	msm_dp_ctrl_config_ctrl_link(ctrl, panel);
+	msm_dp_ctrl_config_mainlink_levels(ctrl);
 
 	msm_dp_ctrl_configure_source_params(ctrl, panel);
 

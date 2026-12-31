@@ -1330,13 +1330,21 @@ static int msm_dp_ctrl_wait4video_ready(struct msm_dp_ctrl_private *ctrl)
 }
 
 static int msm_dp_ctrl_set_vx_px(struct msm_dp_ctrl_private *ctrl,
-			     u8 v_level, u8 p_level)
+				 u8 v_level, u8 p_level)
 {
 	union phy_configure_opts *phy_opts = &ctrl->phy_opts;
+	int i;
 
-	/* TODO: Update for all lanes instead of just first one */
-	phy_opts->dp.voltage[0] = v_level;
-	phy_opts->dp.pre[0] = p_level;
+	if (ctrl->link->link_params.num_lanes > ARRAY_SIZE(phy_opts->dp.voltage))
+		return -EINVAL;
+
+	phy_opts->dp.lanes = ctrl->link->link_params.num_lanes;
+	phy_opts->dp.link_rate = ctrl->link->link_params.rate / 100;
+
+	for (i = 0; i < phy_opts->dp.lanes; i++) {
+		phy_opts->dp.voltage[i] = v_level;
+		phy_opts->dp.pre[i] = p_level;
+	}
 	phy_opts->dp.set_voltages = 1;
 	phy_configure(ctrl->phy, phy_opts);
 	phy_opts->dp.set_voltages = 0;
@@ -2359,16 +2367,6 @@ static bool msm_dp_ctrl_clock_recovery_any_ok(
 	return drm_dp_clock_recovery_ok(link_status, reduced_cnt);
 }
 
-static bool msm_dp_ctrl_channel_eq_ok(struct msm_dp_ctrl_private *ctrl)
-{
-	u8 link_status[DP_LINK_STATUS_SIZE];
-	int num_lanes = ctrl->link->link_params.num_lanes;
-
-	drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
-
-	return drm_dp_channel_eq_ok(link_status, num_lanes);
-}
-
 int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			struct msm_dp_panel *panel)
 {
@@ -2420,10 +2418,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			break;
 		} else if (training_step == DP_TRAINING_1) {
 			/* link train_1 failed */
-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
+			if (msm_dp_aux_hpd_disconnected(ctrl->aux) ||
+			    drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
 				break;
-
-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
 
 			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
 			if (rc < 0) { /* already in RBR = 1.6G */
@@ -2445,10 +2442,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			}
 		} else if (training_step == DP_TRAINING_2) {
 			/* link train_2 failed */
-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
+			if (msm_dp_aux_hpd_disconnected(ctrl->aux) ||
+			    drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
 				break;
-
-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
 
 			if (!drm_dp_clock_recovery_ok(link_status,
 					ctrl->link->link_params.num_lanes))
@@ -2465,6 +2461,16 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
 		}
 
+		/* Never train an uncompressed stream below its payload rate. */
+		if (!panel->msm_dp_mode.dsc_en &&
+		    pixel_rate * panel->msm_dp_mode.bpp >
+		    ctrl->link->link_params.rate * ctrl->link->link_params.num_lanes * 8) {
+			rc = -ENOSPC;
+			break;
+		}
+
+		drm_dbg_dp(ctrl->drm_dev, "retry training: rate=%u lanes=%u\n",
+			   ctrl->link->link_params.rate, ctrl->link->link_params.num_lanes);
 		rc = msm_dp_ctrl_reinitialize_mainlink(ctrl, panel);
 		if (rc) {
 			DRM_ERROR("Failed to reinitialize mainlink. rc=%d\n", rc);
@@ -2496,14 +2502,6 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	}
 
 	return rc;
-}
-
-static int msm_dp_ctrl_link_retrain(struct msm_dp_ctrl_private *ctrl,
-				    struct msm_dp_panel *panel)
-{
-	int training_step = DP_TRAINING_NONE;
-
-	return msm_dp_ctrl_setup_main_link(ctrl, panel, &training_step);
 }
 
 static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
@@ -2574,43 +2572,6 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
 	msm_dp_write_link(ctrl, REG_DP_SOFTWARE_NVID, nvid);
 }
 
-int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
-				  struct msm_dp_panel *panel,
-				  bool force_link_train)
-{
-	int ret = 0;
-	struct msm_dp_ctrl_private *ctrl;
-
-	if (!msm_dp_ctrl)
-		return -EINVAL;
-
-	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
-
-	drm_dbg_dp(ctrl->drm_dev, "rate=%d, num_lanes=%d\n",
-		   ctrl->link->link_params.rate,
-		   ctrl->link->link_params.num_lanes);
-
-	drm_dbg_dp(ctrl->drm_dev,
-		"core_clk_on=%d link_clk_on=%d stream_clk_on=%d\n",
-		ctrl->core_clks_on, ctrl->link_clks_on, ctrl->stream_clks_on);
-
-	if (!ctrl->link_clks_on) { /* link clk is off */
-		ret = msm_dp_ctrl_enable_mainlink_clocks(ctrl, panel);
-		if (ret) {
-			DRM_ERROR("Failed to start link clocks. ret=%d\n", ret);
-			return ret;
-		}
-	}
-
-	if (force_link_train || !msm_dp_ctrl_channel_eq_ok(ctrl))
-		msm_dp_ctrl_link_retrain(ctrl, panel);
-
-	/* stop txing train pattern to end link training */
-	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
-
-	return ret;
-}
-
 int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *panel)
 {
 	int ret = 0;
@@ -2633,8 +2594,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 	drm_dbg_dp(ctrl->drm_dev, "pixel_rate=%lu\n", pixel_rate);
 
 	ret = msm_dp_ctrl_on_pixel_clk(ctrl, pixel_rate);
-	if (ret)
-		return ret;
+	if (ret) {
+		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+		goto disable_link;
+	}
 
 	/*
 	 * Set up transfer unit values and set controller state to send
@@ -2657,18 +2620,28 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 
 	msm_dp_ctrl_setup_tr_unit(ctrl, panel);
 
+	/* Release the receiver only when the video stream is ready. */
+	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
 
 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
 	if (ret)
-		return ret;
+		goto disable_link;
 
 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
 	drm_dbg_dp(ctrl->drm_dev,
 		"mainlink %s\n", mainlink_ready ? "READY" : "NOT READY");
-	if (mainlink_ready)
-		msm_dp_ctrl_enable_fec_dsc(ctrl, panel);
+	if (!mainlink_ready) {
+		ret = -ETIMEDOUT;
+		goto disable_link;
+	}
 
+	msm_dp_ctrl_enable_fec_dsc(ctrl, panel);
+	return 0;
+
+disable_link:
+	msm_dp_ctrl_off_pixel_clk(msm_dp_ctrl);
+	msm_dp_ctrl_off_link(msm_dp_ctrl, panel);
 	return ret;
 }
 

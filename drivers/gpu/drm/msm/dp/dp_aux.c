@@ -666,6 +666,16 @@ u32 msm_dp_aux_get_hpd_intr_status(struct drm_dp_aux *msm_dp_aux)
 	return isr & (mask | ~DP_DP_HPD_INT_MASK);
 }
 
+/* An external Type-C HPD bridge leaves the controller HPD block off. */
+bool msm_dp_aux_hpd_disconnected(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	return (msm_dp_read_aux(aux, REG_DP_DP_HPD_CTRL) & DP_DP_HPD_CTRL_HPD_EN) &&
+	       !msm_dp_aux_is_link_connected(msm_dp_aux);
+}
+
 u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
 {
 	struct msm_dp_aux_private *aux =

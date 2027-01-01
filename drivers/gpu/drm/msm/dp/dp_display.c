@@ -418,10 +418,13 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		return ret;
+	if (!dp->plugged) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			return ret;
+		}
+		dp->plugged = true;
 	}
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
@@ -433,8 +436,6 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
-
-	dp->plugged = true;
 
 	return ret;
 };
@@ -474,8 +475,8 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	if (!dp->msm_dp_display.is_edp)
 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
 
-	/* triggered by irq_hdp with sink_count = 0 */
-	if (dp->link->sink_count == 0)
+	/* triggered by irq_hdp with sink_count = 0 or unplug while stream is off */
+	if (dp->link->sink_count == 0 || !dp->msm_dp_display.power_on)
 		msm_dp_display_host_phy_exit(dp);
 
 	/*
@@ -946,6 +947,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	struct msm_dp_display_private *priv;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	struct drm_dp_desc desc;
+	bool was_plugged;
 	bool phy_deinit;
 	int ret;
 
@@ -954,6 +956,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
 	guard(mutex)(&priv->plugged_lock);
+	was_plugged = priv->plugged;
 	ret = pm_runtime_resume_and_get(&dp->pdev->dev);
 	if (ret) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -1000,15 +1003,21 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 
 end:
 	/*
-	 * If we detected the DPRX, leave the controller on so that it doesn't
-	 * lose the state.
+	 * Keep exactly one runtime PM reference while priv->plugged is true.
+	 * Drop the temporary reference taken above when already plugged or
+	 * disconnected, and drop the plugged reference too if detect() observed
+	 * a disconnect.
 	 */
 	if (!priv->plugged) {
-		if (phy_deinit) {
+		if ((phy_deinit || was_plugged) && !dp->power_on) {
 			msm_dp_aux_enable_xfers(priv->aux, false);
 			msm_dp_display_host_phy_exit(priv);
 		}
 
+		pm_runtime_put_sync(&dp->pdev->dev);
+		if (was_plugged)
+			pm_runtime_put_sync(&dp->pdev->dev);
+	} else if (was_plugged) {
 		pm_runtime_put_sync(&dp->pdev->dev);
 	}
 
@@ -1370,6 +1379,9 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_display_host_phy_exit(dp);
 		msm_dp_aux_hpd_disable(dp->aux);
+	} else if (dp->phy_initialized) {
+		msm_dp_aux_enable_xfers(dp->aux, false);
+		msm_dp_display_host_phy_exit(dp);
 	}
 	msm_dp_display_host_deinit(dp);
 
@@ -1392,6 +1404,9 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_aux_hpd_enable(dp->aux);
 		msm_dp_display_host_phy_init(dp);
+	} else if (dp->plugged) {
+		msm_dp_display_host_phy_init(dp);
+		msm_dp_aux_enable_xfers(dp->aux, true);
 	}
 
 	enable_irq(dp->irq);
@@ -1609,7 +1624,7 @@ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 
 	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
 
-	if (dp->link->sink_count == 0)
+	if (dp->plugged && dp->link->sink_count == 0)
 		/* re-init the PHY so that we can listen to Dongle disconnect */
 		msm_dp_ctrl_reinit_phy(dp->ctrl);
 	else

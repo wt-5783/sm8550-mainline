@@ -2222,6 +2222,7 @@
 &usb_1 {
 	/* Match stock HyperOS DTBO cap for USB 3.0 stability behind PS5169. */
 	maximum-speed = "super-speed";
+	mode-switch;
 	status = "okay";
 };
 

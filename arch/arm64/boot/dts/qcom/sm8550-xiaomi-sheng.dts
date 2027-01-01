@@ -1206,6 +1206,8 @@
 		reg = <0x40>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <98 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_trl_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "TRL";
@@ -1227,6 +1229,8 @@
 		reg = <0x41>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <99 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_tlh_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "TLH";
@@ -1248,6 +1252,8 @@
 		reg = <0x42>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <119 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_tll_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "TLL";
@@ -1274,6 +1280,8 @@
 		reg = <0x40>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_blh_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "BLH";
@@ -1295,6 +1303,8 @@
 		reg = <0x41>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <17 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_bll_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "BLL";
@@ -1316,6 +1326,8 @@
 		reg = <0x42>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <85 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l43_brl_irq>;
 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "BRL";
@@ -1985,6 +1997,59 @@
 
 	hall_sensor_default: hall-sensor-default-state {
 		pins = "gpio171", "gpio172";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	/*
+	 * CS35L43 tri-states GPIO2 (active-low IRQ) when entering hibernate.
+	 * Pull-up prevents TLMM default pull-down/floating lines from immediately
+	 * firing spurious level-low IRQs that wake the amplifiers back up.
+	 */
+	cs35l43_blh_irq: cs35l43-blh-irq-state {
+		pins = "gpio8";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l43_bll_irq: cs35l43-bll-irq-state {
+		pins = "gpio17";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l43_brl_irq: cs35l43-brl-irq-state {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l43_trl_irq: cs35l43-trl-irq-state {
+		pins = "gpio98";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l43_tlh_irq: cs35l43-tlh-irq-state {
+		pins = "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l43_tll_irq: cs35l43-tll-irq-state {
+		pins = "gpio119";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;

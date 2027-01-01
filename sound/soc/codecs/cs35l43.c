@@ -1327,6 +1327,11 @@ static int cs35l43_enter_hibernate(struct cs35l43_private *cs35l43)
 	regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_2, 0xFFFFFFFF);
 	regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_3, 0xFFFFFFFF);
 
+	if (cs35l43->irq > 0 && !cs35l43->irq_disabled) {
+		disable_irq(cs35l43->irq);
+		cs35l43->irq_disabled = true;
+	}
+
 	if (cs35l43->limit_spi_clock)
 		regmap_write(cs35l43->regmap, CS35L43_WAKESRC_CTL,
 						CS35L43_WKSRC_SPI);
@@ -1433,6 +1438,11 @@ static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43)
 	regmap_multi_reg_write_bypassed(cs35l43->regmap,
 				cs35l43_pdn_patch,
 				ARRAY_SIZE(cs35l43_pdn_patch));
+
+	if (cs35l43->irq > 0 && cs35l43->irq_disabled) {
+		enable_irq(cs35l43->irq);
+		cs35l43->irq_disabled = false;
+	}
 
 	return 0;
 }

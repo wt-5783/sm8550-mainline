@@ -4277,6 +4277,14 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 	unsigned int val;
 	int ret;
 
+	/*
+	 * Re-assert SW_PWRDN before programming USB PHY registers:
+	 * qmp_combo_usb_power_off() clears SW_PWRDN even when the common block
+	 * remains powered by DP (init_count > 0), in which case
+	 * qmp_combo_com_init() returns early without setting SW_PWRDN again.
+	 */
+	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+
 	qmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
 
 	/* Tx, Rx, and PCS configurations */

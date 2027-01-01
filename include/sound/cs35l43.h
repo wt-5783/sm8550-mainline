@@ -126,6 +126,7 @@ struct cs35l43_private {
 	int low_pwr_mode;
 	bool first_event;
 	bool write_seq_initialized;
+	bool irq_disabled;
 	unsigned int max_spi_freq;
 	struct gpio_desc *reset_gpio;
 	struct mutex hb_lock;

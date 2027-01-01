@@ -37,6 +37,7 @@ struct ps5169 {
 	enum typec_orientation orientation;
 	unsigned long mode;
 	unsigned int svid;
+	bool suspended;
 };
 
 static int ps5169_set(struct ps5169 *ps5169)
@@ -162,7 +163,8 @@ static int ps5169_sw_set(struct typec_switch_dev *sw, enum typec_orientation ori
 			ps5169->mode = TYPEC_STATE_USB;
 		}
 
-		ret = ps5169_set(ps5169);
+		if (!ps5169->suspended)
+			ret = ps5169_set(ps5169);
 	}
 
 	mutex_unlock(&ps5169->lock);
@@ -183,7 +185,8 @@ static int ps5169_retimer_set(struct typec_retimer *retimer, struct typec_retime
 		ps5169->mode = state->mode;
 		ps5169->svid = svid;
 
-		ret = ps5169_set(ps5169);
+		if (!ps5169->suspended)
+			ret = ps5169_set(ps5169);
 	}
 
 	mutex_unlock(&ps5169->lock);
@@ -375,6 +378,21 @@ static void ps5169_remove(struct i2c_client *client)
 	typec_switch_put(ps5169->typec_switch);
 }
 
+static int ps5169_suspend(struct device *dev)
+{
+	struct ps5169 *ps5169 = dev_get_drvdata(dev);
+
+	mutex_lock(&ps5169->lock);
+
+	ps5169->suspended = true;
+	gpiod_set_value_cansleep(ps5169->reset_gpio, 1);
+	regulator_disable(ps5169->dvdd_supply);
+
+	mutex_unlock(&ps5169->lock);
+
+	return 0;
+}
+
 static int ps5169_resume(struct device *dev)
 {
 	struct ps5169 *ps5169 = dev_get_drvdata(dev);
@@ -382,16 +400,27 @@ static int ps5169_resume(struct device *dev)
 
 	mutex_lock(&ps5169->lock);
 
+	ret = regulator_enable(ps5169->dvdd_supply);
+	if (ret) {
+		mutex_unlock(&ps5169->lock);
+		return ret;
+	}
+
+	gpiod_set_value_cansleep(ps5169->reset_gpio, 0);
+	msleep(20);
+
 	ret = ps5169_configure(ps5169);
 	if (!ret && ps5169->orientation != TYPEC_ORIENTATION_NONE)
 		ret = ps5169_set(ps5169);
+
+	ps5169->suspended = false;
 
 	mutex_unlock(&ps5169->lock);
 
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(ps5169_pm_ops, NULL, ps5169_resume);
+static DEFINE_SIMPLE_DEV_PM_OPS(ps5169_pm_ops, ps5169_suspend, ps5169_resume);
 
 static const struct of_device_id ps5169_of_table[] = {
 	{ .compatible = "parade,ps5169" },

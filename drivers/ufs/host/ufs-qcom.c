@@ -356,6 +356,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
 
+	if (host->is_lane_clks_enabled)
+		return 0;
+
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
 		return err;
@@ -367,17 +370,31 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 
 static int ufs_qcom_init_lane_clks(struct ufs_qcom_host *host)
 {
-	int err;
+	static const char *const lane_clk_names[] = {
+		"tx_lane0_sync_clk",
+		"rx_lane0_sync_clk",
+		"rx_lane1_sync_clk",
+	};
 	struct device *dev = host->hba->dev;
+	int err, i;
 
 	if (has_acpi_companion(dev))
 		return 0;
 
-	err = devm_clk_bulk_get_all(dev, &host->clks);
-	if (err <= 0)
+	host->clks = devm_kcalloc(dev, ARRAY_SIZE(lane_clk_names),
+				  sizeof(*host->clks), GFP_KERNEL);
+	if (!host->clks)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(lane_clk_names); i++)
+		host->clks[i].id = lane_clk_names[i];
+
+	err = devm_clk_bulk_get_optional(dev, ARRAY_SIZE(lane_clk_names),
+					 host->clks);
+	if (err)
 		return err;
 
-	host->num_clks = err;
+	host->num_clks = ARRAY_SIZE(lane_clk_names);
 
 	return 0;
 }

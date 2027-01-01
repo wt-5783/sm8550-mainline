@@ -2263,3 +2263,12 @@
 &aoss_qmp {
 	qcom,release-apss-qos-holds;
 };
+
+/*
+ * Disable unused QCE crypto@1dfa000 (CONFIG_CRYPTO_DEV_QCE is not enabled)
+ * so aggre2_noc and mc_virt complete sync_state() and icc_sync_state() drops
+ * boot-time INT_MAX floors on untouched CN0/SH1/SN0 nodes in RPMh sleep set.
+ */
+&crypto {
+	status = "disabled";
+};

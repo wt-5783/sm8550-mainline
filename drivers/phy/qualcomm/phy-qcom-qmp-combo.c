@@ -1294,6 +1294,23 @@ static const struct qmp_phy_init_tbl sm8550_usb3_pcs_usb_tbl[] = {
 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB3_POWER_STATE_CONFIG1, 0x68),
 };
 
+/*
+ * Board-specific USB 3.0 TX/PCS eye-diagram tuning from Xiaomi Pad 6S Pro
+ * (sheng) stock HyperOS DTBO (qcom,qmp-phy-init-seq tail for PS5169 path).
+ */
+static const struct qmp_phy_init_tbl sm8550_sheng_usb3_tx_tuning_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V6_TX_TX_DRV_LVL, 0x00),
+	QMP_PHY_INIT_CFG_LANE(0xe8, 0x2e, 1),
+	QMP_PHY_INIT_CFG_LANE(0xe8, 0x2d, 2),
+	QMP_PHY_INIT_CFG(QSERDES_V6_TX_TX_EMP_POST1_LVL, 0x01),
+};
+
+static const struct qmp_phy_init_tbl sm8550_sheng_usb3_pcs_tuning_tbl[] = {
+	QMP_PHY_INIT_CFG(0x138, 0x15),
+	QMP_PHY_INIT_CFG(0x16c, 0x11),
+	QMP_PHY_INIT_CFG(0x160, 0x1f),
+};
+
 static const struct qmp_phy_init_tbl qmp_v4_dp_serdes_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V4_COM_SVS_MODE_CLK_SEL, 0x05),
 	QMP_PHY_INIT_CFG(QSERDES_V4_COM_SYSCLK_EN_SEL, 0x3b),
@@ -2589,6 +2606,7 @@ struct qmp_phy_cfg {
 	unsigned int pcs_usb_offset;
 
 	bool invert_cc_polarity;
+	bool no_dp_ssc;
 };
 
 struct qmp_combo {
@@ -2652,6 +2670,8 @@ struct qmp_combo {
 	enum typec_orientation orientation;
 
 	struct typec_mux_dev *mux;
+
+	bool sheng_usb3_tuning;
 };
 
 static void qmp_v3_dp_aux_init(struct qmp_combo *qmp);
@@ -3298,6 +3318,8 @@ static const struct qmp_phy_cfg sm8550_usb3dpphy_cfg = {
 	.num_resets		= ARRAY_SIZE(msm8996_usb3phy_reset_l),
 	.vreg_list		= qmp_phy_vreg_l,
 	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
+
+	.no_dp_ssc		= true,
 };
 
 static const struct qmp_phy_cfg sm8650_usb3dpphy_cfg = {
@@ -4409,6 +4431,15 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 		qmp_configure(qmp->dev, pcs_usb, cfg->pcs_usb_tbl,
 			      cfg->pcs_usb_tbl_num);
 
+	if (qmp->sheng_usb3_tuning && qmp->qmpphy_mode != QMPPHY_MODE_USB4) {
+		qmp_configure_lane(qmp->dev, tx, sm8550_sheng_usb3_tx_tuning_tbl,
+				   ARRAY_SIZE(sm8550_sheng_usb3_tx_tuning_tbl), 1);
+		qmp_configure_lane(qmp->dev, tx2, sm8550_sheng_usb3_tx_tuning_tbl,
+				   ARRAY_SIZE(sm8550_sheng_usb3_tx_tuning_tbl), 2);
+		qmp_configure(qmp->dev, pcs, sm8550_sheng_usb3_pcs_tuning_tbl,
+			      ARRAY_SIZE(sm8550_sheng_usb3_pcs_tuning_tbl));
+	}
+
 	if (cfg->has_pwrdn_delay)
 		usleep_range(10, 20);
 
@@ -4662,9 +4693,24 @@ static const struct phy_ops qmp_combo_usb4_phy_ops = {
 	.owner		= THIS_MODULE,
 };
 
+static int qmp_combo_dp_validate(struct phy *phy, enum phy_mode mode,
+				 int submode, union phy_configure_opts *opts)
+{
+	struct qmp_combo *qmp = phy_get_drvdata(phy);
+
+	if (mode != PHY_MODE_DP || !opts)
+		return 0;
+
+	if (qmp->cfg->no_dp_ssc)
+		opts->dp.ssc = 0;
+
+	return 0;
+}
+
 static const struct phy_ops qmp_combo_dp_phy_ops = {
 	.init		= qmp_combo_dp_init,
 	.configure	= qmp_combo_dp_configure,
+	.validate	= qmp_combo_dp_validate,
 	.power_on	= qmp_combo_dp_power_on,
 	.calibrate	= qmp_combo_dp_calibrate,
 	.power_off	= qmp_combo_dp_power_off,
@@ -5548,6 +5594,8 @@ static int qmp_combo_probe(struct platform_device *pdev)
 	qmp->cfg = of_device_get_match_data(dev);
 	if (!qmp->cfg)
 		return -EINVAL;
+
+	qmp->sheng_usb3_tuning = of_machine_is_compatible("xiaomi,sheng");
 
 	mutex_init(&qmp->phy_mutex);
 

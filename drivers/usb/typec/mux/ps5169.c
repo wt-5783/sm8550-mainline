@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_graph.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/usb/typec_dp.h>
@@ -174,17 +175,14 @@ static int ps5169_retimer_set(struct typec_retimer *retimer, struct typec_retime
 {
 	struct ps5169 *ps5169 = typec_retimer_get_drvdata(retimer);
 	struct typec_mux_state mux_state;
+	unsigned int svid = state->alt ? state->alt->svid : 0;
 	int ret = 0;
 
 	mutex_lock(&ps5169->lock);
 
-	if (ps5169->mode != state->mode) {
+	if (ps5169->mode != state->mode || ps5169->svid != svid) {
 		ps5169->mode = state->mode;
-
-		if (state->alt)
-			ps5169->svid = state->alt->svid;
-		else
-			ps5169->svid = 0;
+		ps5169->svid = svid;
 
 		ret = ps5169_set(ps5169);
 	}
@@ -273,6 +271,7 @@ static int ps5169_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ps5169->client = client;
+	i2c_set_clientdata(client, ps5169);
 
 	mutex_init(&ps5169->lock);
 
@@ -377,6 +376,24 @@ static void ps5169_remove(struct i2c_client *client)
 	typec_switch_put(ps5169->typec_switch);
 }
 
+static int ps5169_resume(struct device *dev)
+{
+	struct ps5169 *ps5169 = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&ps5169->lock);
+
+	ret = ps5169_configure(ps5169);
+	if (!ret && ps5169->orientation != TYPEC_ORIENTATION_NONE)
+		ret = ps5169_set(ps5169);
+
+	mutex_unlock(&ps5169->lock);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ps5169_pm_ops, NULL, ps5169_resume);
+
 static const struct of_device_id ps5169_of_table[] = {
 	{ .compatible = "parade,ps5169" },
 	{ }
@@ -387,6 +404,7 @@ static struct i2c_driver ps5169_driver = {
 	.driver = {
 		.name = "ps5169",
 		.of_match_table = ps5169_of_table,
+		.pm = pm_sleep_ptr(&ps5169_pm_ops),
 	},
 	.probe		= ps5169_probe,
 	.remove		= ps5169_remove,

@@ -67,6 +67,7 @@ struct fsa4480 {
 
 	u8 cur_enable;
 	bool swap_sbu_lanes;
+	bool suspended;
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -151,7 +152,8 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
 	if (fsa->orientation != orientation) {
 		fsa->orientation = orientation;
 
-		ret = fsa4480_set(fsa);
+		if (!fsa->suspended)
+			ret = fsa4480_set(fsa);
 	}
 
 	mutex_unlock(&fsa->lock);
@@ -174,7 +176,8 @@ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 		else
 			fsa->svid = 0; // No SVID
 
-		ret = fsa4480_set(fsa);
+		if (!fsa->suspended)
+			ret = fsa4480_set(fsa);
 	}
 
 	mutex_unlock(&fsa->lock);
@@ -364,6 +367,23 @@ static int fsa4480_probe(struct i2c_client *client)
 }
 
 /*
+ * Defer Type-C switch/mux I2C writes once the device suspends: async UCSI
+ * connector-change notifications (e.g. cable unplug during suspend) can still
+ * invoke switch_set()/mux_set() after the parent I2C adapter has suspended.
+ * Cached orientation/mode/svid state is applied in fsa4480_resume().
+ */
+static int __maybe_unused fsa4480_suspend(struct device *dev)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+
+	mutex_lock(&fsa->lock);
+	fsa->suspended = true;
+	mutex_unlock(&fsa->lock);
+
+	return 0;
+}
+
+/*
  * The switch also supplies bob1, which the codec's mic-bias and the eUSB2
  * repeater draw from; drop vcc over system sleep and restore the register
  * state on the way back (the chip has no regmap cache).
@@ -404,11 +424,12 @@ static int __maybe_unused fsa4480_resume(struct device *dev)
 	struct fsa4480 *fsa = dev_get_drvdata(dev);
 	int ret;
 
-	if (!fsa->vcc)
-		return 0;
-
 	mutex_lock(&fsa->lock);
-	ret = fsa4480_hw_init(fsa);
+	fsa->suspended = false;
+	if (fsa->vcc)
+		ret = fsa4480_hw_init(fsa);
+	else
+		ret = fsa4480_set(fsa);
 	mutex_unlock(&fsa->lock);
 
 	if (ret)
@@ -418,6 +439,7 @@ static int __maybe_unused fsa4480_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops fsa4480_pm_ops = {
+	.suspend = pm_sleep_ptr(fsa4480_suspend),
 	.suspend_late = pm_sleep_ptr(fsa4480_suspend_late),
 	.resume_early = pm_sleep_ptr(fsa4480_resume_early),
 	.resume = pm_sleep_ptr(fsa4480_resume),

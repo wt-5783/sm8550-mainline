@@ -65,6 +65,7 @@ struct nanosic_wn8030 {
 	bool draining;
 	bool resume_waiting;
 	bool reloading;
+	bool powered_off;
 	bool irq_wake_enabled;
 	bool keyboard_attached;
 	bool userspace_angle_enabled;
@@ -404,7 +405,7 @@ static int nanosic_wn8030_write_cmd(struct nanosic_wn8030 *nanosic,
 	int ret;
 
 	mutex_lock(&nanosic->io_lock);
-	if (READ_ONCE(nanosic->suspended)) {
+	if (READ_ONCE(nanosic->suspended) || READ_ONCE(nanosic->reloading)) {
 		mutex_unlock(&nanosic->io_lock);
 		return -EHOSTDOWN;
 	}
@@ -1661,7 +1662,8 @@ static void nanosic_wn8030_remove(struct i2c_client *client)
 		hid_destroy_device(nanosic->hid_keyboard);
 	if (nanosic->hid_touchpad)
 		hid_destroy_device(nanosic->hid_touchpad);
-	nanosic_wn8030_power_off(nanosic);
+	if (!nanosic->powered_off)
+		nanosic_wn8030_power_off(nanosic);
 }
 
 /*
@@ -1705,6 +1707,50 @@ static int nanosic_wn8030_resume(struct device *dev)
 	if (nanosic->irq_wake_enabled) {
 		disable_irq_wake(nanosic->client->irq);
 		nanosic->irq_wake_enabled = false;
+	}
+
+	if (nanosic->powered_off) {
+		/*
+		 * The MCU rails were powered down during detached suspend.
+		 * Bring VDDIO/DVDD back up, keep the threaded IRQ handler and
+		 * write_cmd() away from I2C while the MCU sits in bootrom, and
+		 * reload firmware asynchronously off the resume critical path
+		 * so display resume is not delayed.
+		 */
+		WRITE_ONCE(nanosic->reloading, true);
+		mutex_lock(&nanosic->io_lock);
+		ret = nanosic_wn8030_power_on(nanosic);
+		mutex_unlock(&nanosic->io_lock);
+		if (ret) {
+			WRITE_ONCE(nanosic->reloading, false);
+			WRITE_ONCE(nanosic->suspended, false);
+			enable_irq(nanosic->client->irq);
+			return ret;
+		}
+		nanosic->powered_off = false;
+		WRITE_ONCE(nanosic->suspended, false);
+		enable_irq(nanosic->client->irq);
+		schedule_work(&nanosic->reload_work);
+		return 0;
+	}
+
+	if (READ_ONCE(nanosic->reloading)) {
+		/*
+		 * A previous firmware reload was canceled by suspend before
+		 * completing; reset back into bootrom and retry asynchronously.
+		 */
+		mutex_lock(&nanosic->io_lock);
+		gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
+		gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
+		usleep_range(10000, 11000);
+		gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
+		msleep(20);
+		mutex_unlock(&nanosic->io_lock);
+
+		WRITE_ONCE(nanosic->suspended, false);
+		enable_irq(nanosic->client->irq);
+		schedule_work(&nanosic->reload_work);
+		return 0;
 	}
 
 	reinit_completion(&nanosic->resume_ack);
@@ -1765,14 +1811,46 @@ static int nanosic_wn8030_resume(struct device *dev)
 static int nanosic_wn8030_suspend(struct device *dev)
 {
 	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
+	bool keyboard_attached = READ_ONCE(nanosic->keyboard_attached);
 	bool allow_wake = device_may_wakeup(dev) &&
-			  READ_ONCE(nanosic->keyboard_attached) &&
+			  keyboard_attached &&
 			  !READ_ONCE(nanosic->lid_closed) &&
 			  !READ_ONCE(nanosic->tablet_mode);
 	int ret;
 
 	cancel_work_sync(&nanosic->reload_work);
 	cancel_work_sync(&nanosic->input_state_work);
+
+	/*
+	 * Three-state standby power policy (intentional UX/power trade-off):
+	 *
+	 * 1. Detached (!keyboard_attached): power off the WN8030 MCU and cut
+	 *    its VDDIO (vreg_l12b_1p8) and DVDD (vreg_l13b_3p3 -> vreg_bob1)
+	 *    supplies to eliminate overnight static leakage. Resume powers the
+	 *    rails back on and reloads firmware asynchronously via reload_work.
+	 *
+	 * 2. Attached, non-wake (keyboard_attached && !allow_wake, e.g. lid
+	 *    closed or folded into tablet mode): keep VDDIO/DVDD enabled and
+	 *    only enter MCU idle sleep without arming IRQ wake. Powering off
+	 *    here would force a 3-4 s 100 kHz I2C firmware reload after Hall
+	 *    lid-open wake, breaking immediate typing on wake.
+	 *
+	 * 3. Attached, wake-capable (keyboard_attached && allow_wake): keep
+	 *    VDDIO/DVDD enabled, put the MCU into idle sleep, and arm IRQ wake
+	 *    so keypresses can wake the tablet.
+	 */
+	if (!keyboard_attached) {
+		WRITE_ONCE(nanosic->suspended, true);
+		WRITE_ONCE(nanosic->reloading, false);
+		disable_irq(nanosic->client->irq);
+		if (!nanosic->powered_off) {
+			mutex_lock(&nanosic->io_lock);
+			nanosic_wn8030_power_off(nanosic);
+			mutex_unlock(&nanosic->io_lock);
+			nanosic->powered_off = true;
+		}
+		return 0;
+	}
 
 	/*
 	 * Keep the shared VDDIO/DVDD rails enabled and put the MCU into idle
@@ -1782,9 +1860,9 @@ static int nanosic_wn8030_suspend(struct device *dev)
 	 * s2idle. IRQ wake is armed below only when a keypress can actually
 	 * wake the tablet.
 	 */
-	reinit_completion(&nanosic->kb_sleep_ack);
-	WRITE_ONCE(nanosic->draining, true);
-	if (READ_ONCE(nanosic->keyboard_attached)) {
+	if (!READ_ONCE(nanosic->reloading)) {
+		reinit_completion(&nanosic->kb_sleep_ack);
+		WRITE_ONCE(nanosic->draining, true);
 		mutex_lock(&nanosic->conn_mutex);
 		ret = nanosic_wn8030_set_kb_power(nanosic, false);
 		if (ret)
